@@ -1,0 +1,36 @@
+name: Build Android APK
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['www/data.json', '**.md']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack project zip
+        run: |
+          unzip -q huststrading.zip -d /tmp/proj
+          cp -r /tmp/proj/huststrading/. app_build/ 2>/dev/null || { mkdir app_build; cp -r /tmp/proj/huststrading/. app_build/; }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
+      - name: Build
+        working-directory: app_build
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          npm ci
+          npx cap sync android
+          cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon
+      - name: Rename APK
+        run: cp app_build/android/app/build/outputs/apk/debug/app-debug.apk huststrading-${{ github.run_number }}.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: huststrading-apk
+          path: huststrading-*.apk
