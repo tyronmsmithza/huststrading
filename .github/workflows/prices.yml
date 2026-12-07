@@ -1,0 +1,73 @@
+name: Refresh prices
+on:
+  schedule:
+    - cron: '*/30 3-21 * * 1-5'   # every 30 min, 05:00-23:00 SAST, weekdays
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: prices
+  cancel-in-progress: false
+jobs:
+  prices:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update prices in www/data.json
+        run: |
+          mkdir -p www
+          [ -f www/data.json ] || cp data.json www/data.json
+          python3 - <<'PY'
+          import json, csv, io, urllib.request, datetime, sys
+          UA = {'User-Agent': 'Mozilla/5.0'}
+          def get(u):
+              return urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=20).read().decode()
+          def stooq(sym):
+              r = list(csv.DictReader(io.StringIO(get('https://stooq.com/q/l/?s=%s&f=sd2t2c&h&e=csv' % sym))))
+              return float(r[0]['Close'])
+          def yahoo(sym):
+              j = json.loads(get('https://query1.finance.yahoo.com/v8/finance/chart/%s?interval=5m&range=1d' % sym))
+              return float(j['chart']['result'][0]['meta']['regularMarketPrice'])
+          SRC = {  # field: (stooq symbol, yahoo symbol)
+              'current': ('xauusd', 'XAUUSD=X'),
+              'plat_current': ('xptusd', 'PL=F'),
+              'brent_current': ('cb.f', 'BZ=F'),
+              'usdzar_current': ('usdzar', 'USDZAR=X'),
+          }
+          d = json.load(open('www/data.json'))
+          m = d['market']
+          changed = 0
+          for field, (s, y) in SRC.items():
+              v = None
+              for fn, sym in ((stooq, s), (yahoo, y)):
+                  try:
+                      v = fn(sym)
+                      break
+                  except Exception as e:
+                      print(field, fn.__name__, 'failed:', e)
+              old = m.get(field)
+              if v is None or v <= 0:
+                  print(field, 'no price, kept', old)
+                  continue
+              if old and abs(v / old - 1) > 0.05:
+                  print(field, 'rejected %s (more than 5%% from %s)' % (v, old))
+                  continue
+              m[field] = round(v, 5)
+              changed += 1
+              print(field, old, '->', m[field])
+          if not changed:
+              print('Nothing updated, leaving file as is')
+              sys.exit(0)
+          now = datetime.datetime.now(datetime.timezone.utc)
+          sast = now + datetime.timedelta(hours=2)
+          m['feed_asof'] = sast.strftime('%-d %b %H:%M') + ' SAST'
+          d['feed_asof'] = m['feed_asof']
+          d['updated'] = now.strftime('%Y-%m-%dT%H:%M:%SZ')
+          json.dump(d, open('www/data.json', 'w'), ensure_ascii=False, separators=(',', ':'))
+          PY
+      - name: Commit if changed
+        run: |
+          git config user.name "price-bot"
+          git config user.email "price-bot@users.noreply.github.com"
+          git add www/data.json
+          git diff --cached --quiet || (git commit -m "Refresh prices" && git pull --rebase -q && git push)
