@@ -1,0 +1,12 @@
+{
+  "appId": "za.co.tyronsmith.huststrading",
+  "appName": "Hust Desk",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#0e1016"
+  }
+}
