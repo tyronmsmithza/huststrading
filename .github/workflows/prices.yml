@@ -18,52 +18,172 @@ jobs:
           mkdir -p www
           [ -f www/data.json ] || cp data.json www/data.json
           python3 - <<'PY'
-          import json, csv, io, urllib.request, datetime, sys
-          UA = {'User-Agent': 'Mozilla/5.0'}
+          import json, csv, io, urllib.request, urllib.parse, datetime, sys, os
+
+          UA = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36'}
+          DATA = 'www/data.json'
+
+
           def get(u):
               return urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=20).read().decode()
+
+
           def stooq(sym):
               r = list(csv.DictReader(io.StringIO(get('https://stooq.com/q/l/?s=%s&f=sd2t2c&h&e=csv' % sym))))
               return float(r[0]['Close'])
-          def yahoo(sym):
-              j = json.loads(get('https://query1.finance.yahoo.com/v8/finance/chart/%s?interval=5m&range=1d' % sym))
-              return float(j['chart']['result'][0]['meta']['regularMarketPrice'])
-          SRC = {  # field: (stooq symbol, yahoo symbol)
-              'current': ('xauusd', 'XAUUSD=X'),
-              'plat_current': ('xptusd', 'PL=F'),
-              'brent_current': ('cb.f', 'BZ=F'),
-              'usdzar_current': ('usdzar', 'USDZAR=X'),
+
+
+          def bars(sym):
+              """Return (c, p, q): latest price, previous close, close before that (Yahoo daily bars)."""
+              j = json.loads(get('https://query1.finance.yahoo.com/v8/finance/chart/%s?interval=1d&range=10d' % urllib.parse.quote(sym, safe='')))
+              res = j['chart']['result'][0]
+              closes = [x for x in res['indicators']['quote'][0]['close'] if x is not None]
+              if len(closes) < 3:
+                  raise ValueError('not enough bars for %s' % sym)
+              c, p, q = closes[-1], closes[-2], closes[-3]
+              live = res.get('meta', {}).get('regularMarketPrice')
+              if live and abs(live / c - 1) < 0.15:
+                  c = float(live)
+              return float(c), float(p), float(q)
+
+
+          def safe_bars(sym):
+              try:
+                  return bars(sym)
+              except Exception as e:
+                  print('  %s failed: %s' % (sym, e))
+                  return None
+
+
+          def pct(a, b):
+              return (a / b - 1) * 100
+
+
+          def jse_open(now_utc):
+              s = now_utc + datetime.timedelta(hours=2)
+              return s.weekday() < 5 and 9 <= s.hour < 17
+
+
+          # id -> (Yahoo JSE/primary symbol, Yahoo US symbol)
+          DUALS = {
+              'gfi': ('GFI.JO', 'GFI'), 'har': ('HAR.JO', 'HMY'), 'agl': ('ANG.JO', 'AU'),
+              'ssw': ('SSW.JO', 'SBSW'), 'val': ('VAL.JO', 'ANGPY'), 'imp': ('IMP.JO', 'IMPUY'),
+              'tcent': ('0700.HK', 'TCEHY'), 'npn': ('NPN.JO', 'NPSNY'), 'prx': ('PRX.JO', 'PROSY'),
+              'bti': ('BTI.JO', 'BTI'), 'sol': ('SOL.JO', 'SSL'),
           }
-          d = json.load(open('www/data.json'))
-          m = d['market']
-          changed = 0
-          for field, (s, y) in SRC.items():
-              v = None
-              for fn, sym in ((stooq, s), (yahoo, y)):
+          MOVERS = {
+              'sp': 'ES=F', 'nq': 'NQ=F', 'ftse': '^FTSE', 'kospi': '^KS11', 'nikkei': '^N225',
+              'hsi': '^HSI', 'vix': '^VIX', 'aapl': 'AAPL', 'googl': 'GOOGL', 'nvda': 'NVDA',
+              'pltr': 'PLTR', 'tsla': 'TSLA', 'ant': 'ANT', 'spcx': 'SPCX',
+          }
+          DROP = {'spp'}  # removed rows
+
+
+          def update_markets(m):
+              SRC = {
+                  'current': ('xauusd', 'XAUUSD=X'),
+                  'plat_current': ('xptusd', 'PL=F'),
+                  'brent_current': ('cb.f', 'BZ=F'),
+                  'usdzar_current': ('usdzar', 'USDZAR=X'),
+              }
+              n = 0
+              for field, (s, y) in SRC.items():
+                  v = None
                   try:
-                      v = fn(sym)
-                      break
+                      v = stooq(s)
                   except Exception as e:
-                      print(field, fn.__name__, 'failed:', e)
-              old = m.get(field)
-              if v is None or v <= 0:
-                  print(field, 'no price, kept', old)
-                  continue
-              if old and abs(v / old - 1) > 0.05:
-                  print(field, 'rejected %s (more than 5%% from %s)' % (v, old))
-                  continue
-              m[field] = round(v, 5)
-              changed += 1
-              print(field, old, '->', m[field])
-          if not changed:
-              print('Nothing updated, leaving file as is')
-              sys.exit(0)
-          now = datetime.datetime.now(datetime.timezone.utc)
-          sast = now + datetime.timedelta(hours=2)
-          m['feed_asof'] = sast.strftime('%-d %b %H:%M') + ' SAST'
-          d['feed_asof'] = m['feed_asof']
-          d['updated'] = now.strftime('%Y-%m-%dT%H:%M:%SZ')
-          json.dump(d, open('www/data.json', 'w'), ensure_ascii=False, separators=(',', ':'))
+                      print(field, 'stooq failed:', e)
+                  if v is None or v <= 0:
+                      b = safe_bars(y)
+                      v = b[0] if b else None
+                  old = m.get(field)
+                  if v is None or v <= 0:
+                      print(field, 'no price, kept', old)
+                      continue
+                  if old and abs(v / old - 1) > 0.05:
+                      print(field, 'rejected %s (more than 5%% from %s)' % (v, old))
+                      continue
+                  m[field] = round(v, 5)
+                  n += 1
+                  print(field, old, '->', m[field])
+              return n
+
+
+          def update_duals(d, m, now):
+              n = 0
+              is_open = jse_open(now)
+              fx = m.get('usdzar_current') or 17.4
+              hkd = safe_bars('HKD=X')
+              usdhkd = hkd[0] if hkd and 7 < hkd[0] < 8.5 else 7.78
+              rows = {r['id']: r for r in d['duals']}
+              for id_, (sa_sym, us_sym) in DUALS.items():
+                  r = rows.get(id_)
+                  if not r:
+                      continue
+                  sa = safe_bars(sa_sym)
+                  us = safe_bars(us_sym)
+                  div = r.get('sa_div') or (1 if id_ == 'tcent' else 100)
+                  if sa:
+                      c, p, q = [x / div for x in sa]
+                      if id_ == 'tcent':
+                          # Hong Kong: show latest vs previous close, live equals latest
+                          r['sa_price'], r['sa_chg'] = round(c, 2), round(pct(c, p), 2)
+                          r['sa_live'], r['sa_live_chg'] = round(c, 2), round(pct(c, p), 2)
+                          m['hk_now'], m['hk_prev'] = round(c, 2), round(p, 2)
+                      elif is_open:
+                          r['sa_price'], r['sa_chg'] = round(p, 2), round(pct(p, q), 2)
+                          r['sa_live'], r['sa_live_chg'] = round(c, 2), round(pct(c, p), 2)
+                      else:
+                          r['sa_price'], r['sa_chg'] = round(c, 2), round(pct(c, p), 2)
+                          r['sa_live'], r['sa_live_chg'] = round(c, 2), round(pct(c, p), 2)
+                      n += 1
+                  if us:
+                      uc, up, _ = us
+                      rate = usdhkd if id_ == 'tcent' else fx
+                      r['us_price'] = round(uc * rate / (r.get('ratio') or 1), 2)
+                      r['us_chg'] = round(pct(uc, up), 2)
+                      n += 1
+              d['duals'] = [r for r in d['duals'] if r['id'] not in DROP]
+              return n
+
+
+          def update_movers(d, now):
+              n = 0
+              sast = now + datetime.timedelta(hours=2)
+              asof = sast.strftime('%-d %b %H:%M') + ' SAST'
+              for r in d['movers']:
+                  sym = MOVERS.get(r['id'])
+                  if not sym:
+                      continue
+                  b = safe_bars(sym)
+                  if not b:
+                      continue
+                  c, p, _ = b
+                  r['price'], r['chg'], r['asof'] = round(c, 2), round(pct(c, p), 2), asof
+                  n += 1
+              return n
+
+
+          def main():
+              d = json.load(open(DATA))
+              m = d['market']
+              now = datetime.datetime.now(datetime.timezone.utc)
+              changed = update_markets(m)
+              changed += update_duals(d, m, now)
+              changed += update_movers(d, now)
+              if not changed:
+                  print('Nothing updated, leaving file as is')
+                  return
+              sast = now + datetime.timedelta(hours=2)
+              m['feed_asof'] = sast.strftime('%-d %b %H:%M') + ' SAST'
+              d['feed_asof'] = m['feed_asof']
+              d['updated'] = now.strftime('%Y-%m-%dT%H:%M:%SZ')
+              json.dump(d, open(DATA, 'w'), ensure_ascii=False, separators=(',', ':'))
+              print('updated', changed, 'values')
+
+
+          if __name__ == '__main__':
+              main()
           PY
       - name: Commit if changed
         run: |
