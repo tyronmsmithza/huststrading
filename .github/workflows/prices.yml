@@ -82,22 +82,27 @@ jobs:
 
 
           def update_markets(m):
+              # field -> (Stooq symbol, Yahoo fallbacks tried in order)
               SRC = {
-                  'current': ('xauusd', 'XAUUSD=X'),
-                  'plat_current': ('xptusd', 'PL=F'),
-                  'brent_current': ('cb.f', 'BZ=F'),
-                  'usdzar_current': ('usdzar', 'USDZAR=X'),
+                  'current': ('xauusd', ['XAUUSD=X', 'GC=F', 'MGC=F']),  # spot first, then gold futures
+                  'plat_current': ('xptusd', ['XPTUSD=X', 'PL=F']),
+                  'brent_current': ('cb.f', ['BZ=F']),
+                  'usdzar_current': ('usdzar', ['USDZAR=X', 'ZAR=X']),
               }
               n = 0
-              for field, (s, y) in SRC.items():
+              for field, (s, ys) in SRC.items():
                   v = None
                   try:
                       v = stooq(s)
                   except Exception as e:
                       print(field, 'stooq failed:', e)
-                  if v is None or v <= 0:
+                  for y in ys:
+                      if v is not None and v > 0:
+                          break
                       b = safe_bars(y)
                       v = b[0] if b else None
+                      if v:
+                          print(field, 'from', y)
                   old = m.get(field)
                   if v is None or v <= 0:
                       print(field, 'no price, kept', old)
