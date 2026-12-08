@@ -12,12 +12,14 @@ jobs:
   prices:
     runs-on: ubuntu-latest
     steps:
+      # Always check out the latest main, not the commit that triggered the run:
+      # a run queued behind another one would otherwise start from a stale data.json.
       - uses: actions/checkout@v4
-      - name: Update prices in www/data.json
+        with:
+          ref: main
+      - name: Write price updater
         run: |
-          mkdir -p www
-          [ -f www/data.json ] || cp data.json www/data.json
-          python3 - <<'PY'
+          cat > "$RUNNER_TEMP/update_prices.py" <<'PY'
           import json, csv, io, urllib.request, urllib.parse, datetime, sys, os
 
           UA = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36'}
@@ -185,9 +187,31 @@ jobs:
           if __name__ == '__main__':
               main()
           PY
-      - name: Commit if changed
+      - name: Update prices and push
         run: |
           git config user.name "price-bot"
           git config user.email "price-bot@users.noreply.github.com"
-          git add www/data.json
-          git diff --cached --quiet || (git commit -m "Refresh prices" && git pull --rebase -q && git push)
+          # data.json is one minified line, so a rebase on top of any other change to it
+          # always conflicts. Instead: reset to the latest main, re-run the updater, push;
+          # if someone pushed in between, start again from their version.
+          for attempt in 1 2 3 4; do
+            git fetch -q origin main
+            git reset -q --hard origin/main
+            mkdir -p www
+            [ -f www/data.json ] || cp data.json www/data.json
+            python3 "$RUNNER_TEMP/update_prices.py"
+            git add www/data.json
+            if git diff --cached --quiet; then
+              echo "No price changes to commit"
+              exit 0
+            fi
+            git commit -q -m "Refresh prices"
+            if git push -q origin HEAD:main; then
+              echo "Pushed on attempt $attempt"
+              exit 0
+            fi
+            echo "Push rejected (main moved), retrying..."
+            sleep $((attempt * 5))
+          done
+          echo "Gave up after 4 attempts"
+          exit 1
