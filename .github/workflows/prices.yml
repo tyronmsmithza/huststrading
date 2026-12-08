@@ -12,14 +12,12 @@ jobs:
   prices:
     runs-on: ubuntu-latest
     steps:
-      # Always check out the latest main, not the commit that triggered the run:
-      # a run queued behind another one would otherwise start from a stale data.json.
       - uses: actions/checkout@v4
-        with:
-          ref: main
-      - name: Write price updater
+      - name: Write update script
         run: |
-          cat > "$RUNNER_TEMP/update_prices.py" <<'PY'
+          mkdir -p www
+          [ -f www/data.json ] || cp data.json www/data.json
+          cat > "$RUNNER_TEMP/update_data.py" <<'PY'
           import json, csv, io, urllib.request, urllib.parse, datetime, sys, os
 
           UA = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36'}
@@ -79,45 +77,30 @@ jobs:
               'pltr': 'PLTR', 'tsla': 'TSLA', 'ant': 'ANT', 'spcx': 'SPCX',
           }
           DROP = {'spp'}  # removed rows
+          # US shares per one JSE share: US price x USDZAR / ratio = rand per JSE share
+          RATIOS = {'gfi': 1, 'har': 1, 'agl': 1, 'ssw': 4, 'val': 1 / 6, 'imp': 1, 'npn': 0.2, 'prx': 0.2, 'bti': 1, 'sol': 1}
 
 
           def update_markets(m):
-              # field -> (Stooq symbol, Yahoo fallbacks tried in order)
-              SRC = {
-                  'current': ('xauusd', ['XAUUSD=X', 'GC=F', 'MGC=F']),  # futures only as a last resort
-                  'plat_current': ('xptusd', ['PL=F']),  # futures only as a last resort
+              SRC = {  # field: (stooq symbol, [Yahoo symbols to try in order])
+                  'current': ('xauusd', ['XAUUSD=X', 'XAU=X', 'GC=F']),
+                  'plat_current': ('xptusd', ['PL=F']),
                   'brent_current': ('cb.f', ['BZ=F']),
-                  'usdzar_current': ('usdzar', ['USDZAR=X', 'ZAR=X']),
-              }
-              SPOT_APIS = {
-                  'current': [('https://xaus.com/api/v1/spot', 'spot_usd_oz'),
-                              ('https://api.gold-api.com/price/XAU', 'price')],
-                  'plat_current': [('https://api.gold-api.com/price/XPT', 'price')],
+                  'usdzar_current': ('usdzar', ['USDZAR=X']),
               }
               n = 0
-              for field, (s, ys) in SRC.items():
+              for field, (s, y) in SRC.items():
                   v = None
                   try:
                       v = stooq(s)
                   except Exception as e:
                       print(field, 'stooq failed:', e)
-                  # Spot gold/platinum from free no-key APIs before falling back to futures (which trade above spot)
-                  for url, key in (SPOT_APIS.get(field) or []):
-                      if v is not None and v > 0:
-                          break
-                      try:
-                          v = float(json.loads(get(url))[key])
-                          print(field, 'from', url)
-                      except Exception as e:
-                          print(field, url, 'failed:', e)
-                          v = None
-                  for y in ys:
-                      if v is not None and v > 0:
-                          break
-                      b = safe_bars(y)
-                      v = b[0] if b else None
-                      if v:
-                          print(field, 'from', y)
+                  if v is None or v <= 0:
+                      for ysym in y:
+                          b = safe_bars(ysym)
+                          if b:
+                              v = b[0]
+                              break
                   old = m.get(field)
                   if v is None or v <= 0:
                       print(field, 'no price, kept', old)
@@ -145,6 +128,13 @@ jobs:
                   sa = safe_bars(sa_sym)
                   us = safe_bars(us_sym)
                   div = r.get('sa_div') or (1 if id_ == 'tcent' else 100)
+                  # fix a stored wrong ratio even when the US quote can't be fetched
+                  want = RATIOS.get(id_)
+                  have = r.get('ratio') or 1
+                  if want and abs(want - have) > 1e-9:
+                      if r.get('us_price'):
+                          r['us_price'] = round(r['us_price'] * have / want, 2)
+                      r['ratio'] = round(want, 6)
                   if sa:
                       c, p, q = [x / div for x in sa]
                       if id_ == 'tcent':
@@ -162,7 +152,10 @@ jobs:
                   if us:
                       uc, up, _ = us
                       rate = usdhkd if id_ == 'tcent' else fx
-                      r['us_price'] = round(uc * rate / (r.get('ratio') or 1), 2)
+                      ratio = RATIOS.get(id_) or r.get('ratio') or 1
+                      if id_ in RATIOS:
+                          r['ratio'] = round(ratio, 6)
+                      r['us_price'] = round(uc * rate / ratio, 2)
                       r['us_chg'] = round(pct(uc, up), 2)
                       n += 1
               d['duals'] = [r for r in d['duals'] if r['id'] not in DROP]
@@ -207,31 +200,18 @@ jobs:
           if __name__ == '__main__':
               main()
           PY
-      - name: Update prices and push
+      - name: Update prices and commit (retries if the repo changed meanwhile)
         run: |
           git config user.name "price-bot"
           git config user.email "price-bot@users.noreply.github.com"
-          # data.json is one minified line, so a rebase on top of any other change to it
-          # always conflicts. Instead: reset to the latest main, re-run the updater, push;
-          # if someone pushed in between, start again from their version.
-          for attempt in 1 2 3 4; do
+          for i in 1 2 3 4; do
+            python3 "$RUNNER_TEMP/update_data.py"
+            git add www/data.json
+            if git diff --cached --quiet; then echo "No changes to commit"; exit 0; fi
+            git commit -q -m "Refresh prices"
+            if git push -q; then echo "Pushed"; exit 0; fi
+            echo "Push failed (attempt $i), refetching and retrying"
             git fetch -q origin main
             git reset -q --hard origin/main
-            mkdir -p www
-            [ -f www/data.json ] || cp data.json www/data.json
-            python3 "$RUNNER_TEMP/update_prices.py"
-            git add www/data.json
-            if git diff --cached --quiet; then
-              echo "No price changes to commit"
-              exit 0
-            fi
-            git commit -q -m "Refresh prices"
-            if git push -q origin HEAD:main; then
-              echo "Pushed on attempt $attempt"
-              exit 0
-            fi
-            echo "Push rejected (main moved), retrying..."
-            sleep $((attempt * 5))
           done
-          echo "Gave up after 4 attempts"
-          exit 1
+          echo "Gave up after 4 attempts"; exit 1
