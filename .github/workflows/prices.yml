@@ -84,10 +84,14 @@ jobs:
           def update_markets(m):
               # field -> (Stooq symbol, Yahoo fallbacks tried in order)
               SRC = {
-                  'current': ('xauusd', ['XAUUSD=X', 'GC=F', 'MGC=F']),  # spot first, then gold futures
+                  'current': ('xauusd', ['XAUUSD=X', 'GC=F', 'MGC=F']),  # futures only as a last resort
                   'plat_current': ('xptusd', ['XPTUSD=X', 'PL=F']),
                   'brent_current': ('cb.f', ['BZ=F']),
                   'usdzar_current': ('usdzar', ['USDZAR=X', 'ZAR=X']),
+              }
+              SPOT_APIS = {
+                  'current': [('https://xaus.com/api/v1/spot', 'spot_usd_oz'),
+                              ('https://api.gold-api.com/price/XAU', 'price')],
               }
               n = 0
               for field, (s, ys) in SRC.items():
@@ -96,6 +100,16 @@ jobs:
                       v = stooq(s)
                   except Exception as e:
                       print(field, 'stooq failed:', e)
+                  # Spot gold from free no-key APIs before falling back to futures (which trade above spot)
+                  for url, key in (SPOT_APIS.get(field) or []):
+                      if v is not None and v > 0:
+                          break
+                      try:
+                          v = float(json.loads(get(url))[key])
+                          print(field, 'from', url)
+                      except Exception as e:
+                          print(field, url, 'failed:', e)
+                          v = None
                   for y in ys:
                       if v is not None and v > 0:
                           break
